@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>دردشة مباشرة</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100dvh; font-family: system-ui, Tahoma, sans-serif;
+    background: #0f1115; color: #eee; display: flex; flex-direction: column;
+  }
+  header { padding: 14px; text-align: center; font-weight: bold; border-bottom: 1px solid #222; }
+  main {
+    flex: 1; padding: 16px; width: 100%; max-width: 640px; margin: 0 auto;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  button {
+    background: #3b82f6; color: #fff; border: 0; border-radius: 10px;
+    padding: 14px; font-size: 16px; cursor: pointer;
+  }
+  button.alt { background: #444; }
+  textarea, input {
+    width: 100%; padding: 12px; border-radius: 10px; border: 1px solid #333;
+    background: #171a21; color: #eee; font-size: 14px;
+  }
+  textarea { min-height: 110px; direction: ltr; }
+  .hint { color: #999; font-size: 14px; line-height: 1.7; }
+  .hidden { display: none !important; }
+  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; min-height: 200px; }
+  .msg { max-width: 75%; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; word-wrap: break-word; }
+  .me { align-self: flex-start; background: #3b82f6; }
+  .them { align-self: flex-end; background: #1f2330; }
+  .sys { align-self: center; color: #888; font-size: 14px; }
+  #form { display: flex; gap: 8px; }
+  #form input { flex: 1; }
+  #form button { width: auto; }
+</style>
+</head>
+<body>
+<header>دردشة مباشرة</header>
+<main>
+
+  <section id="menu">
+    <p class="hint">الربط يتم بتبادل رمزين بينكما عبر أي تطبيق مراسلة. بعد الربط تنتقل الرسائل مباشرة بينكما ولا تمر بأي خادم.</p>
+    <button id="hostBtn">أنشئ اتصالاً جديداً (الشخص الأول)</button>
+    <button id="guestBtn" class="alt">انضم برمز (الشخص الثاني)</button>
+  </section>
+
+  <section id="host" class="hidden">
+    <p class="hint">1) انسخ هذا الرمز وأرسله للشخص الآخر:</p>
+    <textarea id="offerOut" readonly></textarea>
+    <button id="copyOffer" class="alt">نسخ الرمز</button>
+    <p class="hint">2) بعد أن يرسل لك الشخص الآخر رمز الرد، الصقه هنا:</p>
+    <textarea id="answerIn" placeholder="الصق رمز الرد هنا"></textarea>
+    <button id="connectBtn">اتصل</button>
+  </section>
+
+  <section id="guest" class="hidden">
+    <p class="hint">1) الصق رمز الاتصال الذي أرسله لك الشخص الأول:</p>
+    <textarea id="offerIn" placeholder="الصق الرمز هنا"></textarea>
+    <button id="makeAnswerBtn">أنشئ رمز الرد</button>
+    <textarea id="answerOut" readonly class="hidden"></textarea>
+    <button id="copyAnswer" class="alt hidden">نسخ رمز الرد</button>
+    <p class="hint" id="guestHint"></p>
+  </section>
+
+  <section id="chat" class="hidden">
+    <div id="log"></div>
+    <form id="form">
+      <input id="input" maxlength="500" autocomplete="off" placeholder="اكتب رسالة...">
+      <button>إرسال</button>
+    </form>
+    <button id="endBtn" class="alt">إنهاء المحادثة</button>
+  </section>
+
+  <p id="status" class="hint"></p>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const ICE = [{ urls: 'stun:stun.l.google.com:19302' }];
+let pc = null;
+let dc = null;
+
+const encode = (obj) =>
+  btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(obj))));
+const decode = (str) =>
+  JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(str.trim()), (c) => c.charCodeAt(0))));
+
+function status(t) { $('status').textContent = t; }
+
+function show(id) {
+  ['menu', 'host', 'guest', 'chat'].forEach((s) => $(s).classList.toggle('hidden', s !== id));
+}
+
+function addMsg(text, cls) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + cls;
+  d.textContent = text;
+  $('log').appendChild(d);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+function newPC() {
+  if (pc) pc.close();
+  pc = new RTCPeerConnection({ iceServers: ICE });
+  pc.onconnectionstatechange = () => {
+    if (pc && ['failed', 'closed'].includes(pc.connectionState)) status('انقطع الاتصال المباشر');
+  };
+  return pc;
+}
+
+// ننتظر حتى تُجمع كل بيانات الشبكة داخل الرمز نفسه (لأنه لا يوجد خادم لتبادلها لاحقاً)
+function waitIce(p) {
+  return new Promise((resolve) => {
+    if (p.iceGatheringState === 'complete') return resolve();
+    const check = () => {
+      if (p.iceGatheringState === 'complete') {
+        p.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      }
+    };
+    p.addEventListener('icegatheringstatechange', check);
+    setTimeout(resolve, 8000);
+  });
+}
+
+function openChannel(channel) {
+  dc = channel;
+  dc.onopen = () => {
+    show('chat');
+    $('log').innerHTML = '';
+    addMsg('تم الاتصال. الرسائل تنتقل مباشرة بينكما.', 'sys');
+    $('input').focus();
+  };
+  dc.onmessage = (e) => addMsg(e.data, 'them');
+  dc.onclose = () => { dc = null; status('انتهت المحادثة'); show('menu'); };
+}
+
+function endChat() {
+  if (dc) dc.close();
+  if (pc) pc.close();
+  dc = null;
+  pc = null;
+  status('');
+  show('menu');
+}
+
+async function copyText(el) {
+  el.select();
+  el.setSelectionRange(0, 999999);
+  try {
+    await navigator.clipboard.writeText(el.value);
+  } catch {
+    document.execCommand('copy');
+  }
+  status('تم النسخ');
+}
+
+// الشخص الأول
+$('hostBtn').onclick = async () => {
+  newPC();
+  openChannel(pc.createDataChannel('chat'));
+  status('جاري تجهيز الرمز...');
+  try {
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitIce(pc);
+    $('offerOut').value = encode(pc.localDescription);
+    show('host');
+    status('');
+  } catch {
+    status('تعذّر إنشاء الرمز، حاول مرة أخرى');
+  }
+};
+
+$('copyOffer').onclick = () => copyText($('offerOut'));
+
+$('connectBtn').onclick = async () => {
+  if (!pc) return status('ابدأ من جديد بالضغط على أنشئ اتصالاً');
+  try {
+    const answer = decode($('answerIn').value);
+    await pc.setRemoteDescription(answer);
+    status('جاري الاتصال...');
+  } catch {
+    status('رمز الرد غير صحيح');
+  }
+};
+
+// الشخص الثاني
+$('guestBtn').onclick = () => {
+  $('offerIn').value = '';
+  $('answerOut').value = '';
+  $('answerOut').classList.add('hidden');
+  $('copyAnswer').classList.add('hidden');
+  $('guestHint').textContent = '';
+  show('guest');
+};
+
+$('makeAnswerBtn').onclick = async () => {
+  let offer;
+  try {
+    offer = decode($('offerIn').value);
+  } catch {
+    return status('رمز الاتصال غير صحيح');
+  }
+  newPC();
+  pc.ondatachannel = (e) => openChannel(e.channel);
+  status('جاري تجهيز رمز الرد...');
+  try {
+    await pc.setRemoteDescription(offer);
+    await pc.setLocalDescription(await pc.createAnswer());
+    await waitIce(pc);
+  } catch {
+    return status('تعذّر إنشاء الرد، تأكد من صحة الرمز');
+  }
+  $('answerOut').value = encode(pc.localDescription);
+  $('answerOut').classList.remove('hidden');
+  $('copyAnswer').classList.remove('hidden');
+  $('guestHint').textContent = 'أرسل رمز الرد للشخص الأول. بعد أن يلصقه ويضغط اتصل تبدأ الدردشة.';
+  status('');
+};
+
+$('copyAnswer').onclick = () => copyText($('answerOut'));
+
+// الدردشة
+$('form').onsubmit = (e) => {
+  e.preventDefault();
+  const text = $('input').value.trim();
+  if (!text || !dc || dc.readyState !== 'open') return;
+  dc.send(text);
+  addMsg(text, 'me');
+  $('input').value = '';
+};
+
+$('endBtn').onclick = endChat;
+</script>
+</body>
+</html>
